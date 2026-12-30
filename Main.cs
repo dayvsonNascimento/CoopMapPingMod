@@ -3,6 +3,7 @@ using BTD_Mod_Helper.Api.Coop;
 using BTD_Mod_Helper.Api.Helpers;
 using BTD_Mod_Helper.Api.ModOptions;
 using BTD_Mod_Helper.Extensions;
+using HarmonyLib;
 using Il2CppAssets.Scripts.Unity;
 using Il2CppAssets.Scripts.Unity.UI_New.InGame;
 using Il2CppNinjaKiwi.NKMulti;
@@ -10,7 +11,7 @@ using MelonLoader;
 using UnityEngine;
 using UnityEngine.UI;
 
-[assembly: MelonInfo(typeof(CoopMapPingMod.Main), "Coop Map Ping", "1.0.3", "dayss")]
+[assembly: MelonInfo(typeof(CoopMapPingMod.Main), "Coop Map Ping", "1.0.4", "dayss")]
 [assembly: MelonGame("Ninja Kiwi", "BloonsTD6")]
 
 namespace CoopMapPingMod;
@@ -92,27 +93,63 @@ public class Main : BloonsTD6Mod
 
     public override bool ActOnMessage(Message message)
     {
-        if (message == null || message.code != MessageCode)
+        return TryHandleMessage(message);
+    }
+
+    internal static bool TryHandleMessage(Message? message)
+    {
+        if (message == null)
+        {
+            return false;
+        }
+
+        var pingMessage = Unwrap(message);
+        if (pingMessage == null || pingMessage.code != MessageCode)
         {
             return false;
         }
 
         try
         {
-            var payload = MessageUtils.ReadMessage<MapPingPayload>(message);
+            var payload = MessageUtils.ReadMessage<MapPingPayload>(pingMessage);
             if (payload != null)
             {
                 payload.ScreenX = 0f;
                 payload.ScreenY = 0f;
                 AddPing(payload, useScreen: false);
+                Melon<Main>.Logger.Msg("Ping received from " + payload.PlayerName);
             }
         }
         catch (Exception ex)
         {
-            LoggerInstance.Warning("Received an invalid ping: " + ex.Message);
+            Melon<Main>.Logger.Warning("Received an invalid ping: " + ex.Message);
         }
 
         return true;
+    }
+
+    private static Message? Unwrap(Message message)
+    {
+        if (message.code != PeerTargetedMessage.CODE)
+        {
+            return message;
+        }
+
+        try
+        {
+            var envelope = message.TryCast<PeerTargetedMessage>();
+            if (envelope == null && message.bytes != null)
+            {
+                envelope = new PeerTargetedMessage(message.bytes);
+            }
+
+            return envelope?.Message;
+        }
+        catch (Exception ex)
+        {
+            Melon<Main>.Logger.Warning("Could not read a targeted ping: " + ex.Message);
+            return null;
+        }
     }
 
     private void TrySendPing()
@@ -150,25 +187,131 @@ public class Main : BloonsTD6Mod
             ScreenX = pointer.x,
             ScreenY = pointer.y,
             PlayerName = SafePlayerName(),
-            PeerId = Instances.NKGI != null ? Instances.NKGI.PeerID : 0
+            PeerId = LocalPeerId()
         };
 
         AddPing(payload, useScreen: true);
         LoggerInstance.Msg($"Ping placed at {pointer.x:0},{pointer.y:0}");
         _nextAllowedPingTime = Time.unscaledTime + 0.35f;
+        SendPing(payload);
+    }
 
-        var nkgi = Instances.NKGI;
-        if (nkgi != null && nkgi.IsConnected)
+    private void SendPing(MapPingPayload payload)
+    {
+        var nkgi = FindNkgi();
+        if (nkgi == null)
+        {
+            LoggerInstance.Msg("Ping kept local because this match is not connected to co-op.");
+            return;
+        }
+
+        var peers = OtherPeerIds();
+        var message = MessageUtils.CreateMessageEx(payload, MessageCode);
+        var sent = 0;
+
+        foreach (var peer in peers)
         {
             try
             {
-                nkgi.SendMessageEx(payload, code: MessageCode);
+                nkgi.SendToPeer(peer, message);
+                sent++;
             }
             catch (Exception ex)
             {
-                LoggerInstance.Warning("Could not send ping: " + ex.Message);
+                LoggerInstance.Warning($"Could not send ping to player {peer}: {ex.Message}");
             }
         }
+
+        try
+        {
+            nkgi.SendMessageEx(payload, code: MessageCode);
+            nkgi.relayConnection?.Send();
+        }
+        catch (Exception ex)
+        {
+            LoggerInstance.Warning("Could not broadcast ping: " + ex.Message);
+        }
+
+        LoggerInstance.Msg(sent > 0
+            ? $"Ping sent to {sent} player(s)."
+            : "Ping broadcast to the co-op match.");
+    }
+
+    private static NKMultiGameInterface? FindNkgi()
+    {
+        try
+        {
+            if (Instances.NKGI != null)
+            {
+                return Instances.NKGI;
+            }
+        }
+        catch
+        {
+            // ignored
+        }
+
+        try
+        {
+            var fromGame = Game.instance?.GetNkGI();
+            if (fromGame != null)
+            {
+                return fromGame;
+            }
+        }
+        catch
+        {
+            // ignored
+        }
+
+        try
+        {
+            return Game.instance?.GetCoopLobbyConnection()?.Connection?.NKGI;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static int LocalPeerId()
+    {
+        try
+        {
+            var coop = InGame.instance?.coopGame;
+            if (coop != null)
+            {
+                return coop.OwnPlayerNumber;
+            }
+        }
+        catch
+        {
+            // ignored
+        }
+
+        try
+        {
+            return FindNkgi()?.PeerID ?? 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static List<int> OtherPeerIds()
+    {
+        var peers = new List<int>();
+        var self = LocalPeerId();
+        for (var peer = 1; peer <= 4; peer++)
+        {
+            if (peer != self)
+            {
+                peers.Add(peer);
+            }
+        }
+
+        return peers;
     }
 
     private static void AddPing(MapPingPayload payload, bool useScreen)
@@ -292,13 +435,41 @@ public class Main : BloonsTD6Mod
             return new Vector2(ping.ScreenX, ping.ScreenY);
         }
 
-        var camera = InGame.instance?.sceneCamera;
+        var inGame = InGame.instance;
+        if (inGame != null)
+        {
+            try
+            {
+                var ui = inGame.GetUIFromWorld(new Vector2(ping.SimX, ping.SimY), false);
+                var rect = inGame.uiRect != null ? inGame.uiRect : inGame.fullScreenRect;
+                if (rect != null)
+                {
+                    var world = rect.TransformPoint(new Vector3(ui.x, ui.y, 0f));
+                    var canvas = rect.GetComponentInParent<Canvas>();
+                    var canvasCamera = canvas != null && canvas.renderMode != RenderMode.ScreenSpaceOverlay
+                        ? canvas.worldCamera
+                        : null;
+                    return RectTransformUtility.WorldToScreenPoint(canvasCamera, world);
+                }
+            }
+            catch
+            {
+                // Fall back to the local camera if the UI conversion is unavailable.
+            }
+        }
+
+        var camera = inGame?.sceneCamera;
         if (camera == null)
         {
             return new Vector2(ping.ScreenX, ping.ScreenY);
         }
 
-        var screen = camera.WorldToScreenPoint(new Vector3(ping.UnityX, ping.UnityY, ping.UnityZ));
+        var screen = camera.WorldToScreenPoint(new Vector3(ping.SimX, ping.SimY, 0f));
+        if (screen.z < 0f)
+        {
+            screen = camera.WorldToScreenPoint(new Vector3(ping.UnityX, ping.UnityY, ping.UnityZ));
+        }
+
         return new Vector2(screen.x, screen.y);
     }
 
@@ -461,4 +632,27 @@ public class MapPingPayload
     public float ScreenY { get; set; }
     public string PlayerName { get; set; } = "Player";
     public int PeerId { get; set; }
+}
+
+[HarmonyPatch(typeof(NKMultiConnection), nameof(NKMultiConnection.Receive))]
+internal static class PingReceivePatch
+{
+    private static void Postfix(NKMultiConnection __instance)
+    {
+        var queue = __instance.ReceiveQueue;
+        if (queue == null || queue.Count == 0)
+        {
+            return;
+        }
+
+        var count = queue.Count;
+        for (var i = 0; i < count; i++)
+        {
+            var message = queue.Dequeue();
+            if (!Main.TryHandleMessage(message))
+            {
+                queue.Enqueue(message);
+            }
+        }
+    }
 }
