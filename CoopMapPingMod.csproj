@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>CoopMapPingMod</RootNamespace>
+    <AssemblyName>CoopMapPingMod</AssemblyName>
+  </PropertyGroup>
+</Project>
