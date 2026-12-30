@@ -6,12 +6,14 @@ using BTD_Mod_Helper.Extensions;
 using HarmonyLib;
 using Il2CppAssets.Scripts.Unity;
 using Il2CppAssets.Scripts.Unity.UI_New.InGame;
+using Il2CppAssets.Scripts.Unity.Network;
 using Il2CppNinjaKiwi.NKMulti;
+using Il2CppNinjaKiwi.NKMulti.IO;
 using MelonLoader;
 using UnityEngine;
 using UnityEngine.UI;
 
-[assembly: MelonInfo(typeof(CoopMapPingMod.Main), "Coop Map Ping", "1.0.4", "dayss")]
+[assembly: MelonInfo(typeof(CoopMapPingMod.Main), "Coop Map Ping", "1.0.5", "dayss")]
 [assembly: MelonGame("Ninja Kiwi", "BloonsTD6")]
 
 namespace CoopMapPingMod;
@@ -58,6 +60,8 @@ public class Main : BloonsTD6Mod
     private static Sprite? _ringSprite;
     private static Font? _font;
     private static bool _drawErrorLogged;
+    private static string? _lastReceivedKey;
+    private static float _lastReceivedTime;
 
     public override void OnApplicationStart()
     {
@@ -114,6 +118,14 @@ public class Main : BloonsTD6Mod
             var payload = MessageUtils.ReadMessage<MapPingPayload>(pingMessage);
             if (payload != null)
             {
+                var key = payload.PeerId + ":" + payload.SimX.ToString("0.00") + ":" + payload.SimY.ToString("0.00");
+                if (key == _lastReceivedKey && Time.unscaledTime - _lastReceivedTime < 0.25f)
+                {
+                    return true;
+                }
+
+                _lastReceivedKey = key;
+                _lastReceivedTime = Time.unscaledTime;
                 payload.ScreenX = 0f;
                 payload.ScreenY = 0f;
                 AddPing(payload, useScreen: false);
@@ -207,34 +219,30 @@ public class Main : BloonsTD6Mod
 
         var peers = OtherPeerIds();
         var message = MessageUtils.CreateMessageEx(payload, MessageCode);
-        var sent = 0;
-
-        foreach (var peer in peers)
+        var relay = nkgi.relayConnection;
+        if (relay?.Writer == null)
         {
-            try
-            {
-                nkgi.SendToPeer(peer, message);
-                sent++;
-            }
-            catch (Exception ex)
-            {
-                LoggerInstance.Warning($"Could not send ping to player {peer}: {ex.Message}");
-            }
+            LoggerInstance.Warning("Ping was not sent because the co-op connection is not ready.");
+            return;
         }
 
         try
         {
-            nkgi.SendMessageEx(payload, code: MessageCode);
-            nkgi.relayConnection?.Send();
+            relay.Writer.Write(message);
+            foreach (var peer in peers)
+            {
+                nkgi.SendToPeer(peer, message);
+            }
+
+            relay.Send();
+            LoggerInstance.Msg(peers.Count > 0
+                ? "Ping sent to player " + string.Join(", ", peers) + "."
+                : "Ping broadcast to the co-op match.");
         }
         catch (Exception ex)
         {
-            LoggerInstance.Warning("Could not broadcast ping: " + ex.Message);
+            LoggerInstance.Warning("Could not send ping: " + ex.Message);
         }
-
-        LoggerInstance.Msg(sent > 0
-            ? $"Ping sent to {sent} player(s)."
-            : "Ping broadcast to the co-op match.");
     }
 
     private static NKMultiGameInterface? FindNkgi()
@@ -303,12 +311,29 @@ public class Main : BloonsTD6Mod
     {
         var peers = new List<int>();
         var self = LocalPeerId();
+        Il2CppSystem.Collections.Generic.Dictionary<byte, CoopPlayerInfo>? players = null;
+        try
+        {
+            players = InGame.instance?.coopGame?.TryCast<Btd6CoopGameNetworked>()?.PlayersInfo;
+        }
+        catch
+        {
+            players = null;
+        }
+
         for (var peer = 1; peer <= 4; peer++)
         {
-            if (peer != self)
+            if (peer == self)
             {
-                peers.Add(peer);
+                continue;
             }
+
+            if (players != null && !players.ContainsKey((byte)peer))
+            {
+                continue;
+            }
+
+            peers.Add(peer);
         }
 
         return peers;
@@ -634,25 +659,11 @@ public class MapPingPayload
     public int PeerId { get; set; }
 }
 
-[HarmonyPatch(typeof(NKMultiConnection), nameof(NKMultiConnection.Receive))]
+[HarmonyPatch(typeof(MessageReader), nameof(MessageReader.Read))]
 internal static class PingReceivePatch
 {
-    private static void Postfix(NKMultiConnection __instance)
+    private static void Postfix(Message __result)
     {
-        var queue = __instance.ReceiveQueue;
-        if (queue == null || queue.Count == 0)
-        {
-            return;
-        }
-
-        var count = queue.Count;
-        for (var i = 0; i < count; i++)
-        {
-            var message = queue.Dequeue();
-            if (!Main.TryHandleMessage(message))
-            {
-                queue.Enqueue(message);
-            }
-        }
+        Main.TryHandleMessage(__result);
     }
 }
