@@ -13,7 +13,7 @@ using MelonLoader;
 using UnityEngine;
 using UnityEngine.UI;
 
-[assembly: MelonInfo(typeof(CoopMapPingMod.Main), "Coop Map Ping", "1.0.5", "dayss")]
+[assembly: MelonInfo(typeof(CoopMapPingMod.Main), "Coop Map Ping", "1.0.6", "dayss")]
 [assembly: MelonGame("Ninja Kiwi", "BloonsTD6")]
 
 namespace CoopMapPingMod;
@@ -108,7 +108,7 @@ public class Main : BloonsTD6Mod
         }
 
         var pingMessage = Unwrap(message);
-        if (pingMessage == null || pingMessage.code != MessageCode)
+        if (pingMessage == null || !string.Equals(pingMessage.code, MessageCode, StringComparison.Ordinal))
         {
             return false;
         }
@@ -129,7 +129,8 @@ public class Main : BloonsTD6Mod
                 payload.ScreenX = 0f;
                 payload.ScreenY = 0f;
                 AddPing(payload, useScreen: false);
-                Melon<Main>.Logger.Msg("Ping received from " + payload.PlayerName);
+                var screen = ScreenPosition(Pings[Pings.Count - 1]);
+                Melon<Main>.Logger.Msg($"Ping received from {payload.PlayerName} at {screen.x:0},{screen.y:0}");
             }
         }
         catch (Exception ex)
@@ -142,7 +143,7 @@ public class Main : BloonsTD6Mod
 
     private static Message? Unwrap(Message message)
     {
-        if (message.code != PeerTargetedMessage.CODE)
+        if (!string.Equals(message.code, PeerTargetedMessage.CODE, StringComparison.Ordinal))
         {
             return message;
         }
@@ -228,7 +229,7 @@ public class Main : BloonsTD6Mod
 
         try
         {
-            relay.Writer.Write(message);
+            nkgi.SendMessageEx(payload, code: MessageCode);
             foreach (var peer in peers)
             {
                 nkgi.SendToPeer(peer, message);
@@ -460,42 +461,28 @@ public class Main : BloonsTD6Mod
             return new Vector2(ping.ScreenX, ping.ScreenY);
         }
 
-        var inGame = InGame.instance;
-        if (inGame != null)
+        var camera = InGame.instance?.sceneCamera;
+        if (camera != null)
         {
-            try
+            var world = new Vector3(ping.UnityX, ping.UnityY, ping.UnityZ);
+            if (world.sqrMagnitude < 0.001f)
             {
-                var ui = inGame.GetUIFromWorld(new Vector2(ping.SimX, ping.SimY), false);
-                var rect = inGame.uiRect != null ? inGame.uiRect : inGame.fullScreenRect;
-                if (rect != null)
-                {
-                    var world = rect.TransformPoint(new Vector3(ui.x, ui.y, 0f));
-                    var canvas = rect.GetComponentInParent<Canvas>();
-                    var canvasCamera = canvas != null && canvas.renderMode != RenderMode.ScreenSpaceOverlay
-                        ? canvas.worldCamera
-                        : null;
-                    return RectTransformUtility.WorldToScreenPoint(canvasCamera, world);
-                }
+                world = new Vector3(ping.SimX, ping.SimY, 0f);
             }
-            catch
+
+            var screen = camera.WorldToScreenPoint(world);
+            if (screen.z < 0f)
             {
-                // Fall back to the local camera if the UI conversion is unavailable.
+                screen = camera.WorldToScreenPoint(new Vector3(ping.SimX, ping.SimY, ping.UnityZ));
+            }
+
+            if (screen.z >= 0f)
+            {
+                return new Vector2(screen.x, screen.y);
             }
         }
 
-        var camera = inGame?.sceneCamera;
-        if (camera == null)
-        {
-            return new Vector2(ping.ScreenX, ping.ScreenY);
-        }
-
-        var screen = camera.WorldToScreenPoint(new Vector3(ping.SimX, ping.SimY, 0f));
-        if (screen.z < 0f)
-        {
-            screen = camera.WorldToScreenPoint(new Vector3(ping.UnityX, ping.UnityY, ping.UnityZ));
-        }
-
-        return new Vector2(screen.x, screen.y);
+        return new Vector2(ping.ScreenX, ping.ScreenY);
     }
 
     private static void CleanupExpiredPings()
@@ -664,6 +651,36 @@ internal static class PingReceivePatch
 {
     private static void Postfix(Message __result)
     {
-        Main.TryHandleMessage(__result);
+        try
+        {
+            Main.TryHandleMessage(__result);
+        }
+        catch (Exception ex)
+        {
+            Melon<Main>.Logger.Warning("Could not read a ping from the network: " + ex.Message);
+        }
+    }
+}
+
+[HarmonyPatch(typeof(NKMultiConnection), nameof(NKMultiConnection.Receive))]
+internal static class PingQueuePatch
+{
+    private static void Postfix(NKMultiConnection __instance)
+    {
+        var queue = __instance.ReceiveQueue;
+        if (queue == null || queue.Count == 0)
+        {
+            return;
+        }
+
+        var count = queue.Count;
+        for (var i = 0; i < count; i++)
+        {
+            var message = queue.Dequeue();
+            if (!Main.TryHandleMessage(message))
+            {
+                queue.Enqueue(message);
+            }
+        }
     }
 }
