@@ -3,7 +3,7 @@ namespace CoopMapPingMod;
 public static class ModHelperData
 {
     public const string WorksOnVersion = "58.2";
-    public const string Version = "1.0.7";
+    public const string Version = "1.0.8";
     public const string Name = "Coop Map Ping";
     public const string Description = "Lets you ping a spot on the map. Solo pings are shown locally for testing. In co-op, only players with this mod can see the ping.";
     public const string Author = "dayss";

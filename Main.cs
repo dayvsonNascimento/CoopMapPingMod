@@ -14,7 +14,7 @@ using MelonLoader;
 using UnityEngine;
 using UnityEngine.UI;
 
-[assembly: MelonInfo(typeof(CoopMapPingMod.Main), "Coop Map Ping", "1.0.7", "dayss")]
+[assembly: MelonInfo(typeof(CoopMapPingMod.Main), "Coop Map Ping", "1.0.8", "dayss")]
 [assembly: MelonGame("Ninja Kiwi", "BloonsTD6")]
 
 namespace CoopMapPingMod;
@@ -547,7 +547,7 @@ public class Main : BloonsTD6Mod
         label.font = PingFont();
         label.fontSize = 22;
         label.alignment = TextAnchor.MiddleCenter;
-        label.color = Color.white;
+        label.color = ping.Color;
         label.text = ping.PlayerName;
         label.raycastTarget = false;
         label.horizontalOverflow = HorizontalWrapMode.Overflow;
@@ -722,12 +722,13 @@ public class Main : BloonsTD6Mod
 
     private static Color ColorForPeer(int peerId)
     {
-        return (peerId % 4) switch
+        return peerId switch
         {
-            1 => new Color(1f, 0.2f, 0.85f),
-            2 => new Color(0.2f, 1f, 0.35f),
-            3 => new Color(1f, 0.85f, 0.15f),
-            _ => new Color(0.2f, 0.9f, 1f)
+            1 => new Color(228f / 255f, 65f / 255f, 29f / 255f),
+            2 => new Color(20f / 255f, 117f / 255f, 236f / 255f),
+            3 => new Color(255f / 255f, 204f / 255f, 0f / 255f),
+            4 => new Color(30f / 255f, 177f / 255f, 0f / 255f),
+            _ => new Color(228f / 255f, 65f / 255f, 29f / 255f)
         };
     }
 
