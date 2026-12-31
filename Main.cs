@@ -6,6 +6,7 @@ using BTD_Mod_Helper.Extensions;
 using HarmonyLib;
 using Il2CppAssets.Scripts.Unity;
 using Il2CppAssets.Scripts.Unity.UI_New.InGame;
+using Il2CppAssets.Scripts.Unity.UI_New.InGame.EmotesMenu.Emotes;
 using Il2CppAssets.Scripts.Unity.Network;
 using Il2CppNinjaKiwi.NKMulti;
 using Il2CppNinjaKiwi.NKMulti.IO;
@@ -13,7 +14,7 @@ using MelonLoader;
 using UnityEngine;
 using UnityEngine.UI;
 
-[assembly: MelonInfo(typeof(CoopMapPingMod.Main), "Coop Map Ping", "1.0.6", "dayss")]
+[assembly: MelonInfo(typeof(CoopMapPingMod.Main), "Coop Map Ping", "1.0.7", "dayss")]
 [assembly: MelonGame("Ninja Kiwi", "BloonsTD6")]
 
 namespace CoopMapPingMod;
@@ -21,6 +22,7 @@ namespace CoopMapPingMod;
 public class Main : BloonsTD6Mod
 {
     public const string MessageCode = "DayvsonMapPing.v1";
+    public const string EmotePrefix = "DP1;";
 
     public static readonly ModSettingBool Enabled = new(true)
     {
@@ -62,6 +64,8 @@ public class Main : BloonsTD6Mod
     private static bool _drawErrorLogged;
     private static string? _lastReceivedKey;
     private static float _lastReceivedTime;
+    private static bool _networkHookLogged;
+    private static readonly HashSet<string> LoggedCodes = new();
 
     public override void OnApplicationStart()
     {
@@ -107,9 +111,16 @@ public class Main : BloonsTD6Mod
             return false;
         }
 
+        if (!_networkHookLogged)
+        {
+            _networkHookLogged = true;
+            Melon<Main>.Logger.Msg("Co-op network hook saw message " + message.code);
+        }
+
         var pingMessage = Unwrap(message);
         if (pingMessage == null || !string.Equals(pingMessage.code, MessageCode, StringComparison.Ordinal))
         {
+            LogUnexpectedCode(message, pingMessage);
             return false;
         }
 
@@ -156,6 +167,11 @@ public class Main : BloonsTD6Mod
                 envelope = new PeerTargetedMessage(message.bytes);
             }
 
+            if (envelope?.Message == null)
+            {
+                Melon<Main>.Logger.Warning("Targeted co-op message had no inner ping.");
+            }
+
             return envelope?.Message;
         }
         catch (Exception ex)
@@ -163,6 +179,22 @@ public class Main : BloonsTD6Mod
             Melon<Main>.Logger.Warning("Could not read a targeted ping: " + ex.Message);
             return null;
         }
+    }
+
+    private static void LogUnexpectedCode(Message outer, Message? inner)
+    {
+        var code = inner?.code ?? outer.code;
+        if (string.IsNullOrEmpty(code) || code is "GE" or "ECHO" or "ECHR" or "DC" or "PCM" or "MPM" or "JSRM")
+        {
+            return;
+        }
+
+        if (!LoggedCodes.Add(outer.code + ">" + code))
+        {
+            return;
+        }
+
+        Melon<Main>.Logger.Msg("Ignored co-op message " + outer.code + " / " + code);
     }
 
     private void TrySendPing()
@@ -209,12 +241,67 @@ public class Main : BloonsTD6Mod
         SendPing(payload);
     }
 
+    internal static bool TryHandleEmotePing(int playerId, string? emoteId)
+    {
+        if (string.IsNullOrEmpty(emoteId) || !emoteId.StartsWith(EmotePrefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        try
+        {
+            var parts = emoteId.Split(';');
+            if (parts.Length < 7)
+            {
+                Melon<Main>.Logger.Warning("Ignored a ping emote with missing coordinates.");
+                return true;
+            }
+
+            var payload = new MapPingPayload
+            {
+                PeerId = int.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture),
+                SimX = float.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture),
+                SimY = float.Parse(parts[3], System.Globalization.CultureInfo.InvariantCulture),
+                UnityX = float.Parse(parts[4], System.Globalization.CultureInfo.InvariantCulture),
+                UnityY = float.Parse(parts[5], System.Globalization.CultureInfo.InvariantCulture),
+                UnityZ = float.Parse(parts[6], System.Globalization.CultureInfo.InvariantCulture),
+                PlayerName = parts.Length > 7 ? parts[7] : "Player " + playerId
+            };
+
+            if (payload.PeerId == LocalPeerId() || playerId == LocalPeerId())
+            {
+                return true;
+            }
+
+            var key = payload.PeerId + ":" + payload.SimX.ToString("0.00") + ":" + payload.SimY.ToString("0.00");
+            if (key == _lastReceivedKey && Time.unscaledTime - _lastReceivedTime < 0.25f)
+            {
+                return true;
+            }
+
+            _lastReceivedKey = key;
+            _lastReceivedTime = Time.unscaledTime;
+            AddPing(payload, useScreen: false);
+            var screen = ScreenPosition(Pings[Pings.Count - 1]);
+            Melon<Main>.Logger.Msg($"Ping received from {payload.PlayerName} at {screen.x:0},{screen.y:0}");
+        }
+        catch (Exception ex)
+        {
+            Melon<Main>.Logger.Warning("Received an invalid ping emote: " + ex.Message);
+        }
+
+        return true;
+    }
+
     private void SendPing(MapPingPayload payload)
     {
+        var sentEmote = TrySendEmotePing(payload);
         var nkgi = FindNkgi();
         if (nkgi == null)
         {
-            LoggerInstance.Msg("Ping kept local because this match is not connected to co-op.");
+            LoggerInstance.Msg(sentEmote
+                ? "Ping sent through the co-op match."
+                : "Ping kept local because this match is not connected to co-op.");
             return;
         }
 
@@ -223,21 +310,23 @@ public class Main : BloonsTD6Mod
         var relay = nkgi.relayConnection;
         if (relay?.Writer == null)
         {
-            LoggerInstance.Warning("Ping was not sent because the co-op connection is not ready.");
+            LoggerInstance.Warning(sentEmote
+                ? "Ping sent through the co-op match. The extra network ping was skipped because the connection is not ready."
+                : "Ping was not sent because the co-op connection is not ready.");
             return;
         }
 
         try
         {
-            nkgi.SendMessageEx(payload, code: MessageCode);
             foreach (var peer in peers)
             {
                 nkgi.SendToPeer(peer, message);
             }
 
+            nkgi.SendMessageEx(payload, code: MessageCode);
             relay.Send();
             LoggerInstance.Msg(peers.Count > 0
-                ? "Ping sent to player " + string.Join(", ", peers) + "."
+                ? "Ping sent to player " + string.Join(", ", peers) + " from player " + LocalPeerId() + "."
                 : "Ping broadcast to the co-op match.");
         }
         catch (Exception ex)
@@ -246,8 +335,52 @@ public class Main : BloonsTD6Mod
         }
     }
 
+    private bool TrySendEmotePing(MapPingPayload payload)
+    {
+        try
+        {
+            var bridge = InGame.instance?.bridge;
+            if (bridge == null || InGame.instance?.coopGame == null)
+            {
+                return false;
+            }
+
+            var name = (payload.PlayerName ?? "Player").Replace(';', ',');
+            var emoteId = string.Join(";",
+                "DP1",
+                payload.PeerId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                payload.SimX.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture),
+                payload.SimY.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture),
+                payload.UnityX.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture),
+                payload.UnityY.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture),
+                payload.UnityZ.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture),
+                name);
+            bridge.SendEmote(bridge.GetInputId(), payload.PeerId, emoteId);
+            LoggerInstance.Msg("Ping sent through the co-op match.");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LoggerInstance.Warning("Could not send ping through the co-op match: " + ex.Message);
+            return false;
+        }
+    }
+
     private static NKMultiGameInterface? FindNkgi()
     {
+        try
+        {
+            var matchNkgi = InGame.instance?.coopGame?.TryCast<Btd6CoopGameNetworked>()?.Connection?.Connection?.NKGI;
+            if (matchNkgi != null)
+            {
+                return matchNkgi;
+            }
+        }
+        catch
+        {
+            // ignored
+        }
+
         try
         {
             if (Instances.NKGI != null)
@@ -667,20 +800,44 @@ internal static class PingQueuePatch
 {
     private static void Postfix(NKMultiConnection __instance)
     {
-        var queue = __instance.ReceiveQueue;
-        if (queue == null || queue.Count == 0)
+        try
         {
-            return;
-        }
-
-        var count = queue.Count;
-        for (var i = 0; i < count; i++)
-        {
-            var message = queue.Dequeue();
-            if (!Main.TryHandleMessage(message))
+            var queue = __instance.ReceiveQueue;
+            if (queue == null || queue.Count == 0)
             {
-                queue.Enqueue(message);
+                return;
             }
+
+            var count = queue.Count;
+            for (var i = 0; i < count; i++)
+            {
+                var message = queue.Dequeue();
+                if (!Main.TryHandleMessage(message))
+                {
+                    queue.Enqueue(message);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Melon<Main>.Logger.Warning("Could not scan the co-op receive queue: " + ex.Message);
+        }
+    }
+}
+
+[HarmonyPatch(typeof(EmotePlayerUi), nameof(EmotePlayerUi.ShowEmote))]
+internal static class PingEmotePatch
+{
+    private static bool Prefix(string emoteId, int playerId)
+    {
+        try
+        {
+            return !Main.TryHandleEmotePing(playerId, emoteId);
+        }
+        catch (Exception ex)
+        {
+            Melon<Main>.Logger.Warning("Could not read a ping emote: " + ex.Message);
+            return true;
         }
     }
 }
